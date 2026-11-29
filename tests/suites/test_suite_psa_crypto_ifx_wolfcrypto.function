@@ -1,0 +1,1060 @@
+/* BEGIN_HEADER */
+/* Tests of the Infineon wolfCrypt transparent driver (ML-DSA, ML-KEM) through
+ * the PSA API. scripts/maintainer/generate_ifx_wolfcrypto_tests.py writes the
+ * .data file with FIPS 203 and FIPS 204 reference vectors. */
+
+#include <string.h>
+
+#include "psa/crypto.h"
+
+/* Deterministic signatures and derived public keys are checked through their
+ * SHA-256 digest. The test runner keeps its largest line buffer for the whole
+ * run, so short data lines leave more heap for ML-DSA on small devices. */
+#define TF_CRYPTO_DIGEST_SIZE PSA_HASH_LENGTH(PSA_ALG_SHA_256)
+
+/* A prefix of the commitment hash that starts every ML-DSA signature. */
+#define TF_CRYPTO_MLDSA_PREFIX_SIZE 32u
+
+/* Empty inputs are passed as NULL, as the PSA core does when it copies them. */
+static const uint8_t *input_or_null(const uint8_t *input, size_t length)
+{
+    return length == 0 ? NULL : input;
+}
+
+static psa_status_t sign_message_any(mbedtls_svc_key_id_t key,
+                                     psa_algorithm_t alg,
+                                     int with_context,
+                                     const data_t *message,
+                                     const uint8_t *context,
+                                     size_t context_length,
+                                     uint8_t *signature,
+                                     size_t signature_size,
+                                     size_t *signature_length)
+{
+    const uint8_t *message_input = input_or_null(message->x, message->len);
+
+    if (with_context) {
+        return psa_sign_message_with_context(key, alg,
+                                             message_input, message->len,
+                                             input_or_null(context, context_length),
+                                             context_length,
+                                             signature, signature_size,
+                                             signature_length);
+    }
+    return psa_sign_message(key, alg, message_input, message->len,
+                            signature, signature_size, signature_length);
+}
+
+static psa_status_t verify_message_any(mbedtls_svc_key_id_t key,
+                                       psa_algorithm_t alg,
+                                       int with_context,
+                                       const data_t *message,
+                                       const uint8_t *context,
+                                       size_t context_length,
+                                       const uint8_t *signature,
+                                       size_t signature_length)
+{
+    const uint8_t *message_input = input_or_null(message->x, message->len);
+    const uint8_t *signature_input = input_or_null(signature, signature_length);
+
+    if (with_context) {
+        return psa_verify_message_with_context(key, alg,
+                                               message_input, message->len,
+                                               input_or_null(context, context_length),
+                                               context_length,
+                                               signature_input, signature_length);
+    }
+    return psa_verify_message(key, alg, message_input, message->len,
+                              signature_input, signature_length);
+}
+
+static psa_status_t import_key_data(psa_key_type_t type, size_t bits,
+                                    psa_key_usage_t usage, psa_algorithm_t alg,
+                                    const data_t *key_data,
+                                    mbedtls_svc_key_id_t *key)
+{
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+
+    psa_set_key_type(&attributes, type);
+    psa_set_key_bits(&attributes, bits);
+    psa_set_key_usage_flags(&attributes, usage);
+    psa_set_key_algorithm(&attributes, alg);
+    return psa_import_key(&attributes, key_data->x, key_data->len, key);
+}
+
+static void set_shared_secret_attributes(psa_key_attributes_t *attributes)
+{
+    psa_set_key_type(attributes, PSA_KEY_TYPE_RAW_DATA);
+    psa_set_key_usage_flags(attributes, PSA_KEY_USAGE_EXPORT);
+}
+
+/* END_HEADER */
+
+/* BEGIN_DEPENDENCIES
+ * depends_on:IFX_PSA_WOLFCRYPTO_PRESENT:MBEDTLS_PSA_CRYPTO_C:PSA_WANT_ALG_SHA_256
+ * END_DEPENDENCIES
+ */
+
+/* BEGIN_CASE */
+void pqc_export_public_from_seed(int type_arg, int bits_arg, data_t *seed,
+                                 data_t *expected_public_key_digest)
+{
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_key_type_t type = type_arg;
+    size_t bits = bits_arg;
+    size_t public_key_size = PSA_EXPORT_PUBLIC_KEY_OUTPUT_SIZE(type, bits);
+    uint8_t *public_key = NULL;
+    size_t public_key_length = 0;
+    uint8_t digest[TF_CRYPTO_DIGEST_SIZE];
+    size_t digest_length = 0;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(type, bits, 0, 0, seed, &key));
+    PSA_ASSERT(psa_get_key_attributes(key, &attributes));
+    TEST_EQUAL(psa_get_key_type(&attributes), type);
+    TEST_EQUAL(psa_get_key_bits(&attributes), bits);
+
+    TEST_CALLOC(public_key, public_key_size + 1);
+    PSA_ASSERT(psa_export_public_key(key, public_key, public_key_size,
+                                     &public_key_length));
+    TEST_EQUAL(public_key_length, public_key_size);
+    PSA_ASSERT(psa_hash_compute(PSA_ALG_SHA_256, public_key, public_key_length,
+                                digest, sizeof(digest), &digest_length));
+    TEST_MEMORY_COMPARE(digest, digest_length,
+                        expected_public_key_digest->x,
+                        expected_public_key_digest->len);
+
+    memset(public_key, 0, public_key_size + 1);
+    PSA_ASSERT(psa_export_public_key(key, public_key, public_key_size + 1,
+                                     &public_key_length));
+    TEST_EQUAL(public_key_length, public_key_size);
+    PSA_ASSERT(psa_hash_compute(PSA_ALG_SHA_256, public_key, public_key_length,
+                                digest, sizeof(digest), &digest_length));
+    TEST_MEMORY_COMPARE(digest, digest_length,
+                        expected_public_key_digest->x,
+                        expected_public_key_digest->len);
+
+    TEST_EQUAL(psa_export_public_key(key, public_key, public_key_size - 1,
+                                     &public_key_length),
+               PSA_ERROR_BUFFER_TOO_SMALL);
+    TEST_EQUAL(public_key_length, 0);
+
+exit:
+    psa_reset_key_attributes(&attributes);
+    psa_destroy_key(key);
+    mbedtls_free(public_key);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mldsa_sign_deterministic(int bits_arg, int with_context,
+                              data_t *seed, data_t *message, data_t *context,
+                              data_t *expected_signature_digest)
+{
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_algorithm_t alg = PSA_ALG_DETERMINISTIC_ML_DSA;
+    size_t bits = bits_arg;
+    size_t signature_size =
+        PSA_SIGN_OUTPUT_SIZE(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits, alg);
+    uint8_t *signature = NULL;
+    size_t signature_length = 0;
+    uint8_t first_digest[TF_CRYPTO_DIGEST_SIZE];
+    uint8_t digest[TF_CRYPTO_DIGEST_SIZE];
+    size_t digest_length = 0;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits,
+                               PSA_KEY_USAGE_SIGN_MESSAGE, alg, seed, &key));
+    TEST_CALLOC(signature, signature_size);
+
+    PSA_ASSERT(sign_message_any(key, alg, with_context, message,
+                                context->x, context->len,
+                                signature, signature_size,
+                                &signature_length));
+    TEST_EQUAL(signature_length, signature_size);
+    PSA_ASSERT(psa_hash_compute(PSA_ALG_SHA_256, signature, signature_length,
+                                first_digest, sizeof(first_digest),
+                                &digest_length));
+
+    PSA_ASSERT(sign_message_any(key, alg, with_context, message,
+                                context->x, context->len,
+                                signature, signature_size,
+                                &signature_length));
+    TEST_EQUAL(signature_length, signature_size);
+    PSA_ASSERT(psa_hash_compute(PSA_ALG_SHA_256, signature, signature_length,
+                                digest, sizeof(digest), &digest_length));
+
+    /* A deterministic signature does not change between calls. */
+    TEST_MEMORY_COMPARE(digest, digest_length,
+                        first_digest, sizeof(first_digest));
+    TEST_MEMORY_COMPARE(digest, digest_length,
+                        expected_signature_digest->x,
+                        expected_signature_digest->len);
+
+exit:
+    psa_destroy_key(key);
+    mbedtls_free(signature);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mldsa_verify_vector(int bits_arg, int alg_arg, int with_context,
+                         data_t *public_key, data_t *message, data_t *context,
+                         data_t *signature)
+{
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_algorithm_t alg = alg_arg;
+    size_t bits = bits_arg;
+    const uint8_t one_byte = 0;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_DSA_PUBLIC_KEY, bits,
+                               PSA_KEY_USAGE_VERIFY_MESSAGE, alg,
+                               public_key, &key));
+    PSA_ASSERT(verify_message_any(key, alg, with_context, message,
+                                  context->x, context->len,
+                                  signature->x, signature->len));
+
+    signature->x[signature->len - 1] ^= 0x01;
+    TEST_EQUAL(verify_message_any(key, alg, with_context, message,
+                                  context->x, context->len,
+                                  signature->x, signature->len),
+               PSA_ERROR_INVALID_SIGNATURE);
+    signature->x[signature->len - 1] ^= 0x01;
+
+    signature->x[0] ^= 0x80;
+    TEST_EQUAL(verify_message_any(key, alg, with_context, message,
+                                  context->x, context->len,
+                                  signature->x, signature->len),
+               PSA_ERROR_INVALID_SIGNATURE);
+    signature->x[0] ^= 0x80;
+
+    if (message->len > 0) {
+        message->x[message->len / 2] ^= 0x01;
+        TEST_EQUAL(verify_message_any(key, alg, with_context, message,
+                                      context->x, context->len,
+                                      signature->x, signature->len),
+                   PSA_ERROR_INVALID_SIGNATURE);
+        message->x[message->len / 2] ^= 0x01;
+    }
+
+    if (context->len > 0) {
+        context->x[0] ^= 0x01;
+        TEST_EQUAL(verify_message_any(key, alg, 1, message,
+                                      context->x, context->len,
+                                      signature->x, signature->len),
+                   PSA_ERROR_INVALID_SIGNATURE);
+        context->x[0] ^= 0x01;
+    } else {
+        TEST_EQUAL(verify_message_any(key, alg, 1, message, &one_byte, 1,
+                                      signature->x, signature->len),
+                   PSA_ERROR_INVALID_SIGNATURE);
+    }
+
+    PSA_ASSERT(psa_destroy_key(key));
+    key = MBEDTLS_SVC_KEY_ID_INIT;
+    public_key->x[0] ^= 0x01;
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_DSA_PUBLIC_KEY, bits,
+                               PSA_KEY_USAGE_VERIFY_MESSAGE, alg,
+                               public_key, &key));
+    public_key->x[0] ^= 0x01;
+    TEST_EQUAL(verify_message_any(key, alg, with_context, message,
+                                  context->x, context->len,
+                                  signature->x, signature->len),
+               PSA_ERROR_INVALID_SIGNATURE);
+
+exit:
+    psa_destroy_key(key);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mldsa_verify_signature_length(int bits_arg, data_t *public_key,
+                                   data_t *message, data_t *context,
+                                   data_t *signature, int signature_length,
+                                   int expected_status)
+{
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_algorithm_t alg = PSA_ALG_ML_DSA;
+    uint8_t *modified = NULL;
+    size_t length = signature_length;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_DSA_PUBLIC_KEY, bits_arg,
+                               PSA_KEY_USAGE_VERIFY_MESSAGE, alg,
+                               public_key, &key));
+    TEST_CALLOC(modified, length + 1);
+    memcpy(modified, signature->x,
+           length < signature->len ? length : signature->len);
+
+    TEST_EQUAL(verify_message_any(key, alg, 1, message,
+                                  context->x, context->len,
+                                  modified, length),
+               expected_status);
+
+exit:
+    psa_destroy_key(key);
+    mbedtls_free(modified);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mldsa_sign_verify_round_trip(int bits_arg, data_t *message,
+                                  data_t *context)
+{
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t other_key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t public_key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_algorithm_t alg = PSA_ALG_ML_DSA;
+    size_t bits = bits_arg;
+    size_t signature_size =
+        PSA_SIGN_OUTPUT_SIZE(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits, alg);
+    size_t public_key_size =
+        PSA_EXPORT_PUBLIC_KEY_OUTPUT_SIZE(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits);
+    uint8_t *buffer = NULL;
+    uint8_t *output;
+    size_t length = 0;
+    uint8_t prefix[TF_CRYPTO_MLDSA_PREFIX_SIZE];
+    uint8_t other_context[1] = { 0 };
+    const uint8_t *wrong_context = other_context;
+    size_t wrong_context_length = sizeof(other_context);
+
+    PSA_INIT();
+
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_ML_DSA_KEY_PAIR);
+    psa_set_key_bits(&attributes, bits);
+    psa_set_key_usage_flags(&attributes,
+                            PSA_KEY_USAGE_SIGN_MESSAGE |
+                            PSA_KEY_USAGE_VERIFY_MESSAGE);
+    psa_set_key_algorithm(&attributes, alg);
+    PSA_ASSERT(psa_generate_key(&attributes, &key));
+    PSA_ASSERT(psa_generate_key(&attributes, &other_key));
+    psa_reset_key_attributes(&attributes);
+    PSA_ASSERT(psa_get_key_attributes(key, &attributes));
+    TEST_EQUAL(psa_get_key_bits(&attributes), bits);
+
+    /* An odd offset gives the driver unaligned output buffers. */
+    TEST_CALLOC(buffer, (signature_size > public_key_size ?
+                         signature_size : public_key_size) + 1);
+    output = buffer + 1;
+
+    PSA_ASSERT(psa_export_public_key(other_key, output, public_key_size,
+                                     &length));
+    TEST_EQUAL(length, public_key_size);
+    memcpy(prefix, output, sizeof(prefix));
+    PSA_ASSERT(psa_export_public_key(key, output, public_key_size, &length));
+    TEST_EQUAL(length, public_key_size);
+    TEST_ASSERT(memcmp(prefix, output, sizeof(prefix)) != 0);
+
+    psa_reset_key_attributes(&attributes);
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_ML_DSA_PUBLIC_KEY);
+    psa_set_key_bits(&attributes, bits);
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_VERIFY_MESSAGE);
+    psa_set_key_algorithm(&attributes, alg);
+    PSA_ASSERT(psa_import_key(&attributes, output, length, &public_key));
+
+    PSA_ASSERT(sign_message_any(key, alg, 0, message, NULL, 0,
+                                output, signature_size, &length));
+    TEST_EQUAL(length, signature_size);
+    PSA_ASSERT(verify_message_any(key, alg, 0, message, NULL, 0,
+                                  output, length));
+    PSA_ASSERT(verify_message_any(public_key, alg, 0, message, NULL, 0,
+                                  output, length));
+    TEST_EQUAL(verify_message_any(other_key, alg, 0, message, NULL, 0,
+                                  output, length),
+               PSA_ERROR_INVALID_SIGNATURE);
+    memcpy(prefix, output, sizeof(prefix));
+
+    /* Hedged signatures of the same message differ. */
+    PSA_ASSERT(sign_message_any(key, alg, 0, message, NULL, 0,
+                                output, signature_size, &length));
+    TEST_ASSERT(memcmp(prefix, output, sizeof(prefix)) != 0);
+    PSA_ASSERT(verify_message_any(public_key, alg, 0, message, NULL, 0,
+                                  output, length));
+
+    PSA_ASSERT(sign_message_any(key, alg, 1, message,
+                                context->x, context->len,
+                                output, signature_size, &length));
+    PSA_ASSERT(verify_message_any(public_key, alg, 1, message,
+                                  context->x, context->len,
+                                  output, length));
+    if (context->len > 0) {
+        context->x[0] ^= 0x01;
+        wrong_context = context->x;
+        wrong_context_length = context->len;
+        TEST_EQUAL(verify_message_any(public_key, alg, 0, message, NULL, 0,
+                                      output, length),
+                   PSA_ERROR_INVALID_SIGNATURE);
+    }
+    TEST_EQUAL(verify_message_any(public_key, alg, 1, message,
+                                  wrong_context, wrong_context_length,
+                                  output, length),
+               PSA_ERROR_INVALID_SIGNATURE);
+
+exit:
+    psa_reset_key_attributes(&attributes);
+    psa_destroy_key(key);
+    psa_destroy_key(other_key);
+    psa_destroy_key(public_key);
+    mbedtls_free(buffer);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mldsa_context_too_long(int bits_arg, data_t *seed)
+{
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_algorithm_t alg = PSA_ALG_ML_DSA;
+    size_t signature_size =
+        PSA_SIGN_OUTPUT_SIZE(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg, alg);
+    const data_t message = { (uint8_t *) "message", 7 };
+    uint8_t *context = NULL;
+    uint8_t *signature = NULL;
+    size_t signature_length = 0;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg,
+                               PSA_KEY_USAGE_SIGN_MESSAGE |
+                               PSA_KEY_USAGE_VERIFY_MESSAGE,
+                               alg, seed, &key));
+    TEST_CALLOC(context, 256);
+    TEST_CALLOC(signature, signature_size);
+
+    /* FIPS 204 allows contexts of up to 255 bytes. */
+    PSA_ASSERT(sign_message_any(key, alg, 1, &message, context, 255,
+                                signature, signature_size,
+                                &signature_length));
+    PSA_ASSERT(verify_message_any(key, alg, 1, &message, context, 255,
+                                  signature, signature_length));
+
+    /* A 256-byte context is invalid for ML-DSA, not unsupported, and a
+     * one-byte length field must not wrap it to 0. */
+    PSA_ASSERT(sign_message_any(key, alg, 1, &message, context, 0,
+                                signature, signature_size,
+                                &signature_length));
+    TEST_EQUAL(verify_message_any(key, alg, 1, &message, context, 256,
+                                  signature, signature_length),
+               PSA_ERROR_INVALID_ARGUMENT);
+
+    TEST_EQUAL(sign_message_any(key, alg, 1, &message, context, 256,
+                                signature, signature_size, &signature_length),
+               PSA_ERROR_INVALID_ARGUMENT);
+    TEST_EQUAL(signature_length, 0);
+
+exit:
+    psa_destroy_key(key);
+    mbedtls_free(context);
+    mbedtls_free(signature);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mldsa_sign_buffer_too_small(int bits_arg, data_t *seed)
+{
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_algorithm_t alg = PSA_ALG_ML_DSA;
+    size_t signature_size =
+        PSA_SIGN_OUTPUT_SIZE(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg, alg);
+    const data_t message = { (uint8_t *) "message", 7 };
+    uint8_t *signature = NULL;
+    size_t signature_length = 0;
+    int with_context;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg,
+                               PSA_KEY_USAGE_SIGN_MESSAGE, alg, seed, &key));
+    TEST_CALLOC(signature, signature_size);
+
+    for (with_context = 0; with_context <= 1; with_context++) {
+        TEST_EQUAL(sign_message_any(key, alg, with_context, &message, NULL, 0,
+                                    signature, signature_size - 1,
+                                    &signature_length),
+                   PSA_ERROR_BUFFER_TOO_SMALL);
+        TEST_EQUAL(signature_length, 0);
+        TEST_EQUAL(sign_message_any(key, alg, with_context, &message, NULL, 0,
+                                    signature, 0, &signature_length),
+                   PSA_ERROR_BUFFER_TOO_SMALL);
+        TEST_EQUAL(signature_length, 0);
+    }
+
+exit:
+    psa_destroy_key(key);
+    mbedtls_free(signature);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mldsa_usage_checks(int bits_arg, data_t *seed)
+{
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t public_key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_algorithm_t alg = PSA_ALG_ML_DSA;
+    size_t signature_size =
+        PSA_SIGN_OUTPUT_SIZE(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg, alg);
+    size_t public_key_size =
+        PSA_EXPORT_PUBLIC_KEY_OUTPUT_SIZE(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg);
+    const data_t message = { (uint8_t *) "message", 7 };
+    uint8_t *buffer = NULL;
+    size_t length = 0;
+
+    PSA_INIT();
+
+    TEST_CALLOC(buffer, signature_size > public_key_size ?
+                signature_size : public_key_size);
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg,
+                               PSA_KEY_USAGE_VERIFY_MESSAGE, alg, seed, &key));
+    TEST_EQUAL(psa_sign_message(key, alg, message.x, message.len,
+                                buffer, signature_size, &length),
+               PSA_ERROR_NOT_PERMITTED);
+    TEST_EQUAL(psa_sign_message_with_context(key, alg, message.x, message.len,
+                                             NULL, 0, buffer, signature_size,
+                                             &length),
+               PSA_ERROR_NOT_PERMITTED);
+    PSA_ASSERT(psa_destroy_key(key));
+    key = MBEDTLS_SVC_KEY_ID_INIT;
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg,
+                               PSA_KEY_USAGE_SIGN_MESSAGE, alg, seed, &key));
+    PSA_ASSERT(psa_sign_message(key, alg, message.x, message.len,
+                                buffer, signature_size, &length));
+    TEST_EQUAL(psa_verify_message(key, alg, message.x, message.len,
+                                  buffer, length),
+               PSA_ERROR_NOT_PERMITTED);
+    TEST_EQUAL(psa_verify_message_with_context(key, alg,
+                                               message.x, message.len,
+                                               NULL, 0, buffer, length),
+               PSA_ERROR_NOT_PERMITTED);
+
+    /* A public key cannot sign, even with the signing usage flag. */
+    PSA_ASSERT(psa_export_public_key(key, buffer, public_key_size, &length));
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_ML_DSA_PUBLIC_KEY);
+    psa_set_key_bits(&attributes, bits_arg);
+    psa_set_key_usage_flags(&attributes,
+                            PSA_KEY_USAGE_SIGN_MESSAGE |
+                            PSA_KEY_USAGE_VERIFY_MESSAGE);
+    psa_set_key_algorithm(&attributes, alg);
+    PSA_ASSERT(psa_import_key(&attributes, buffer, length, &public_key));
+    TEST_EQUAL(psa_sign_message(public_key, alg, message.x, message.len,
+                                buffer, signature_size, &length),
+               PSA_ERROR_INVALID_ARGUMENT);
+
+exit:
+    psa_reset_key_attributes(&attributes);
+    psa_destroy_key(key);
+    psa_destroy_key(public_key);
+    mbedtls_free(buffer);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mldsa_algorithm_rejected(int bits_arg, data_t *seed, int alg_arg)
+{
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_algorithm_t alg = alg_arg;
+    size_t signature_size =
+        PSA_SIGN_OUTPUT_SIZE(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg,
+                             PSA_ALG_ML_DSA);
+    const data_t message = { (uint8_t *) "message", 7 };
+    uint8_t *signature = NULL;
+    size_t signature_length = 0;
+    psa_status_t status;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg,
+                               PSA_KEY_USAGE_SIGN_MESSAGE |
+                               PSA_KEY_USAGE_VERIFY_MESSAGE,
+                               alg, seed, &key));
+    TEST_CALLOC(signature, signature_size);
+
+    status = psa_sign_message(key, alg, message.x, message.len,
+                              signature, signature_size, &signature_length);
+    TEST_ASSERT(status == PSA_ERROR_NOT_SUPPORTED ||
+                status == PSA_ERROR_INVALID_ARGUMENT);
+    TEST_EQUAL(signature_length, 0);
+
+    status = psa_verify_message(key, alg, message.x, message.len,
+                                signature, signature_size);
+    TEST_ASSERT(status == PSA_ERROR_NOT_SUPPORTED ||
+                status == PSA_ERROR_INVALID_ARGUMENT);
+
+exit:
+    psa_destroy_key(key);
+    mbedtls_free(signature);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void import_key_rejected(int type_arg, int bits_arg, data_t *key_data,
+                         int expected_status, int alternative_status)
+{
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_status_t status;
+
+    PSA_INIT();
+
+    status = import_key_data(type_arg, bits_arg, PSA_KEY_USAGE_EXPORT, 0,
+                             key_data, &key);
+    TEST_ASSERT(status == expected_status || status == alternative_status);
+    TEST_ASSERT(mbedtls_svc_key_id_is_null(key));
+
+exit:
+    psa_destroy_key(key);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void generate_key_rejected(int type_arg, int bits_arg,
+                           int expected_status, int alternative_status)
+{
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_status_t status;
+
+    PSA_INIT();
+
+    psa_set_key_type(&attributes, type_arg);
+    psa_set_key_bits(&attributes, bits_arg);
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_EXPORT);
+    status = psa_generate_key(&attributes, &key);
+    TEST_ASSERT(status == expected_status || status == alternative_status);
+    TEST_ASSERT(mbedtls_svc_key_id_is_null(key));
+
+exit:
+    psa_reset_key_attributes(&attributes);
+    psa_destroy_key(key);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void pqc_output_sizes(int type_arg, int bits_arg)
+{
+    psa_key_type_t type = type_arg;
+    psa_key_type_t public_type = PSA_KEY_TYPE_PUBLIC_KEY_OF_KEY_PAIR(type);
+    size_t bits = bits_arg;
+
+    if (PSA_KEY_TYPE_IS_ML_DSA(type)) {
+        TEST_LE_U(PSA_SIGN_OUTPUT_SIZE(type, bits, PSA_ALG_ML_DSA),
+                  PSA_SIGNATURE_MAX_SIZE);
+    }
+    if (PSA_KEY_TYPE_IS_ML_KEM(type)) {
+        TEST_LE_U(PSA_ENCAPSULATE_CIPHERTEXT_SIZE(type, bits, PSA_ALG_ML_KEM),
+                  PSA_ENCAPSULATE_CIPHERTEXT_MAX_SIZE);
+    }
+    TEST_LE_U(PSA_EXPORT_PUBLIC_KEY_OUTPUT_SIZE(type, bits),
+              PSA_EXPORT_PUBLIC_KEY_MAX_SIZE);
+    TEST_LE_U(PSA_EXPORT_KEY_OUTPUT_SIZE(public_type, bits),
+              PSA_EXPORT_PUBLIC_KEY_MAX_SIZE);
+    TEST_LE_U(PSA_EXPORT_KEY_OUTPUT_SIZE(type, bits),
+              PSA_EXPORT_KEY_PAIR_MAX_SIZE);
+
+exit:
+    ;
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void pqc_max_size_buffers(int type_arg, int bits_arg, data_t *seed)
+{
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t secret = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_key_attributes_t secret_attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_type_t type = type_arg;
+    psa_algorithm_t alg = PSA_KEY_TYPE_IS_ML_DSA(type) ?
+                          PSA_ALG_ML_DSA : PSA_ALG_ML_KEM;
+    psa_key_usage_t usage = PSA_KEY_TYPE_IS_ML_DSA(type) ?
+                            PSA_KEY_USAGE_SIGN_MESSAGE : PSA_KEY_USAGE_ENCRYPT;
+    const data_t message = { (uint8_t *) "message", 7 };
+    uint8_t *buffer = NULL;
+    size_t length = 0;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(type, bits_arg, usage, alg, seed, &key));
+
+    TEST_CALLOC(buffer, PSA_EXPORT_PUBLIC_KEY_MAX_SIZE);
+    PSA_ASSERT(psa_export_public_key(key, buffer,
+                                     PSA_EXPORT_PUBLIC_KEY_MAX_SIZE, &length));
+    mbedtls_free(buffer);
+    buffer = NULL;
+
+    if (PSA_KEY_TYPE_IS_ML_DSA(type)) {
+        TEST_CALLOC(buffer, PSA_SIGNATURE_MAX_SIZE);
+        PSA_ASSERT(psa_sign_message(key, alg, message.x, message.len,
+                                    buffer, PSA_SIGNATURE_MAX_SIZE, &length));
+    } else {
+        set_shared_secret_attributes(&secret_attributes);
+        TEST_CALLOC(buffer, PSA_ENCAPSULATE_CIPHERTEXT_MAX_SIZE);
+        PSA_ASSERT(psa_encapsulate(key, alg, &secret_attributes, &secret,
+                                   buffer, PSA_ENCAPSULATE_CIPHERTEXT_MAX_SIZE,
+                                   &length));
+    }
+
+exit:
+    psa_reset_key_attributes(&secret_attributes);
+    psa_destroy_key(key);
+    psa_destroy_key(secret);
+    mbedtls_free(buffer);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void pqc_export_key(int type_arg, int bits_arg, data_t *key_data)
+{
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_key_type_t type = type_arg;
+    uint8_t *exported = NULL;
+    size_t exported_length = 0;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(type, bits_arg, PSA_KEY_USAGE_EXPORT, 0,
+                               key_data, &key));
+    TEST_CALLOC(exported, key_data->len);
+
+    PSA_ASSERT(psa_export_key(key, exported, key_data->len,
+                              &exported_length));
+    TEST_MEMORY_COMPARE(exported, exported_length,
+                        key_data->x, key_data->len);
+
+    if (PSA_KEY_TYPE_IS_PUBLIC_KEY(type)) {
+        PSA_ASSERT(psa_export_public_key(key, exported, key_data->len,
+                                         &exported_length));
+        TEST_MEMORY_COMPARE(exported, exported_length,
+                            key_data->x, key_data->len);
+    }
+
+exit:
+    psa_destroy_key(key);
+    mbedtls_free(exported);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mlkem_decapsulate(int bits_arg, data_t *seed, data_t *ciphertext,
+                       data_t *expected_shared_secret)
+{
+    psa_key_attributes_t secret_attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t secret = MBEDTLS_SVC_KEY_ID_INIT;
+    uint8_t shared_secret[32];
+    size_t shared_secret_length = 0;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_KEM_KEY_PAIR, bits_arg,
+                               PSA_KEY_USAGE_DECRYPT, PSA_ALG_ML_KEM,
+                               seed, &key));
+    set_shared_secret_attributes(&secret_attributes);
+    PSA_ASSERT(psa_decapsulate(key, PSA_ALG_ML_KEM,
+                               ciphertext->x, ciphertext->len,
+                               &secret_attributes, &secret));
+    PSA_ASSERT(psa_export_key(secret, shared_secret, sizeof(shared_secret),
+                              &shared_secret_length));
+    TEST_MEMORY_COMPARE(shared_secret, shared_secret_length,
+                        expected_shared_secret->x,
+                        expected_shared_secret->len);
+
+exit:
+    psa_reset_key_attributes(&secret_attributes);
+    psa_destroy_key(key);
+    psa_destroy_key(secret);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mlkem_round_trip(int bits_arg, data_t *seed, int use_public_key)
+{
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_attributes_t secret_attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t public_key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t encapsulation_key;
+    mbedtls_svc_key_id_t sender_secret = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t receiver_secret = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t other_secret = MBEDTLS_SVC_KEY_ID_INIT;
+    size_t bits = bits_arg;
+    size_t ciphertext_size =
+        PSA_ENCAPSULATE_CIPHERTEXT_SIZE(PSA_KEY_TYPE_ML_KEM_KEY_PAIR, bits,
+                                        PSA_ALG_ML_KEM);
+    size_t public_key_size =
+        PSA_EXPORT_PUBLIC_KEY_OUTPUT_SIZE(PSA_KEY_TYPE_ML_KEM_KEY_PAIR, bits);
+    uint8_t *buffer = NULL;
+    size_t length = 0;
+    uint8_t prefix[32];
+    uint8_t sender[32];
+    uint8_t receiver[32];
+    size_t sender_length = 0;
+    size_t receiver_length = 0;
+
+    PSA_INIT();
+
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_ML_KEM_KEY_PAIR);
+    psa_set_key_bits(&attributes, bits);
+    psa_set_key_usage_flags(&attributes,
+                            PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attributes, PSA_ALG_ML_KEM);
+    if (seed->len == 0) {
+        PSA_ASSERT(psa_generate_key(&attributes, &key));
+    } else {
+        PSA_ASSERT(psa_import_key(&attributes, seed->x, seed->len, &key));
+    }
+    encapsulation_key = key;
+
+    TEST_CALLOC(buffer, ciphertext_size > public_key_size ?
+                ciphertext_size : public_key_size);
+    if (use_public_key) {
+        PSA_ASSERT(psa_export_public_key(key, buffer, public_key_size,
+                                         &length));
+        psa_reset_key_attributes(&attributes);
+        psa_set_key_type(&attributes, PSA_KEY_TYPE_ML_KEM_PUBLIC_KEY);
+        psa_set_key_bits(&attributes, bits);
+        psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT);
+        psa_set_key_algorithm(&attributes, PSA_ALG_ML_KEM);
+        PSA_ASSERT(psa_import_key(&attributes, buffer, length, &public_key));
+        encapsulation_key = public_key;
+    }
+
+    set_shared_secret_attributes(&secret_attributes);
+    PSA_ASSERT(psa_encapsulate(encapsulation_key, PSA_ALG_ML_KEM,
+                               &secret_attributes, &sender_secret,
+                               buffer, ciphertext_size, &length));
+    TEST_EQUAL(length, ciphertext_size);
+    memcpy(prefix, buffer, sizeof(prefix));
+    PSA_ASSERT(psa_decapsulate(key, PSA_ALG_ML_KEM, buffer, length,
+                               &secret_attributes, &receiver_secret));
+    PSA_ASSERT(psa_export_key(sender_secret, sender, sizeof(sender),
+                              &sender_length));
+    PSA_ASSERT(psa_export_key(receiver_secret, receiver, sizeof(receiver),
+                              &receiver_length));
+    TEST_MEMORY_COMPARE(sender, sender_length, receiver, receiver_length);
+
+    /* A second encapsulation gives another ciphertext and secret. */
+    PSA_ASSERT(psa_encapsulate(encapsulation_key, PSA_ALG_ML_KEM,
+                               &secret_attributes, &other_secret,
+                               buffer, ciphertext_size, &length));
+    TEST_ASSERT(memcmp(prefix, buffer, sizeof(prefix)) != 0);
+    PSA_ASSERT(psa_export_key(other_secret, receiver, sizeof(receiver),
+                              &receiver_length));
+    TEST_ASSERT(memcmp(sender, receiver, sizeof(sender)) != 0);
+
+exit:
+    psa_reset_key_attributes(&attributes);
+    psa_reset_key_attributes(&secret_attributes);
+    psa_destroy_key(key);
+    psa_destroy_key(public_key);
+    psa_destroy_key(sender_secret);
+    psa_destroy_key(receiver_secret);
+    psa_destroy_key(other_secret);
+    mbedtls_free(buffer);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mlkem_decapsulate_ciphertext_length(int bits_arg, data_t *seed,
+                                         int ciphertext_length,
+                                         int expected_status)
+{
+    psa_key_attributes_t secret_attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t secret = MBEDTLS_SVC_KEY_ID_INIT;
+    uint8_t *ciphertext = NULL;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_KEM_KEY_PAIR, bits_arg,
+                               PSA_KEY_USAGE_DECRYPT, PSA_ALG_ML_KEM,
+                               seed, &key));
+    TEST_CALLOC(ciphertext, (size_t) ciphertext_length + 1);
+    set_shared_secret_attributes(&secret_attributes);
+    TEST_EQUAL(psa_decapsulate(key, PSA_ALG_ML_KEM,
+                               input_or_null(ciphertext, ciphertext_length),
+                               ciphertext_length,
+                               &secret_attributes, &secret),
+               expected_status);
+    TEST_ASSERT(mbedtls_svc_key_id_is_null(secret));
+
+exit:
+    psa_reset_key_attributes(&secret_attributes);
+    psa_destroy_key(key);
+    psa_destroy_key(secret);
+    mbedtls_free(ciphertext);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mlkem_parameter_checks(int bits_arg, data_t *seed)
+{
+    psa_key_attributes_t secret_attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t secret = MBEDTLS_SVC_KEY_ID_INIT;
+    size_t ciphertext_size =
+        PSA_ENCAPSULATE_CIPHERTEXT_SIZE(PSA_KEY_TYPE_ML_KEM_KEY_PAIR, bits_arg,
+                                        PSA_ALG_ML_KEM);
+    uint8_t *ciphertext = NULL;
+    size_t ciphertext_length = 0;
+
+    PSA_INIT();
+
+    set_shared_secret_attributes(&secret_attributes);
+    TEST_CALLOC(ciphertext, ciphertext_size);
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_KEM_KEY_PAIR, bits_arg,
+                               PSA_KEY_USAGE_ENCRYPT, PSA_ALG_ML_KEM,
+                               seed, &key));
+    TEST_EQUAL(psa_encapsulate(key, PSA_ALG_ML_KEM, &secret_attributes,
+                               &secret, ciphertext, ciphertext_size - 1,
+                               &ciphertext_length),
+               PSA_ERROR_BUFFER_TOO_SMALL);
+    TEST_ASSERT(mbedtls_svc_key_id_is_null(secret));
+    TEST_EQUAL(psa_encapsulate(key, PSA_ALG_ECDH, &secret_attributes,
+                               &secret, ciphertext, ciphertext_size,
+                               &ciphertext_length),
+               PSA_ERROR_INVALID_ARGUMENT);
+    TEST_ASSERT(mbedtls_svc_key_id_is_null(secret));
+    PSA_ASSERT(psa_encapsulate(key, PSA_ALG_ML_KEM, &secret_attributes,
+                               &secret, ciphertext, ciphertext_size,
+                               &ciphertext_length));
+    PSA_ASSERT(psa_destroy_key(secret));
+    secret = MBEDTLS_SVC_KEY_ID_INIT;
+    TEST_EQUAL(psa_decapsulate(key, PSA_ALG_ML_KEM,
+                               ciphertext, ciphertext_length,
+                               &secret_attributes, &secret),
+               PSA_ERROR_NOT_PERMITTED);
+    PSA_ASSERT(psa_destroy_key(key));
+    key = MBEDTLS_SVC_KEY_ID_INIT;
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_KEM_KEY_PAIR, bits_arg,
+                               PSA_KEY_USAGE_DECRYPT, PSA_ALG_ML_KEM,
+                               seed, &key));
+    TEST_EQUAL(psa_encapsulate(key, PSA_ALG_ML_KEM, &secret_attributes,
+                               &secret, ciphertext, ciphertext_size,
+                               &ciphertext_length),
+               PSA_ERROR_NOT_PERMITTED);
+    TEST_EQUAL(psa_decapsulate(key, PSA_ALG_ECDH,
+                               ciphertext, ciphertext_size,
+                               &secret_attributes, &secret),
+               PSA_ERROR_INVALID_ARGUMENT);
+    TEST_ASSERT(mbedtls_svc_key_id_is_null(secret));
+
+exit:
+    psa_reset_key_attributes(&secret_attributes);
+    psa_destroy_key(key);
+    psa_destroy_key(secret);
+    mbedtls_free(ciphertext);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE */
+void mlkem_public_key_coefficient(int bits_arg, data_t *public_key,
+                                  int expected_status)
+{
+    psa_key_attributes_t secret_attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t secret = MBEDTLS_SVC_KEY_ID_INIT;
+    size_t ciphertext_size =
+        PSA_ENCAPSULATE_CIPHERTEXT_SIZE(PSA_KEY_TYPE_ML_KEM_PUBLIC_KEY, bits_arg,
+                                        PSA_ALG_ML_KEM);
+    uint8_t *ciphertext = NULL;
+    size_t ciphertext_length = 0;
+
+    PSA_INIT();
+
+    /* FIPS 203 requires every coefficient of the encoded t to be below 3329. */
+    TEST_EQUAL(import_key_data(PSA_KEY_TYPE_ML_KEM_PUBLIC_KEY, bits_arg,
+                               PSA_KEY_USAGE_ENCRYPT, PSA_ALG_ML_KEM,
+                               public_key, &key),
+               expected_status);
+    if (expected_status != PSA_SUCCESS) {
+        TEST_ASSERT(mbedtls_svc_key_id_is_null(key));
+        goto exit;
+    }
+
+    set_shared_secret_attributes(&secret_attributes);
+    TEST_CALLOC(ciphertext, ciphertext_size);
+    PSA_ASSERT(psa_encapsulate(key, PSA_ALG_ML_KEM, &secret_attributes,
+                               &secret, ciphertext, ciphertext_size,
+                               &ciphertext_length));
+    TEST_EQUAL(ciphertext_length, ciphertext_size);
+
+exit:
+    psa_reset_key_attributes(&secret_attributes);
+    psa_destroy_key(key);
+    psa_destroy_key(secret);
+    mbedtls_free(ciphertext);
+    PSA_DONE();
+}
+/* END_CASE */
+
+/* BEGIN_CASE depends_on:IFX_PSA_MXCRYPTO_PRESENT */
+void mldsa_with_interleaved_hash(int bits_arg, data_t *seed,
+                                 data_t *first_part, data_t *second_part,
+                                 data_t *expected_digest)
+{
+    psa_hash_operation_t operation = PSA_HASH_OPERATION_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_algorithm_t alg = PSA_ALG_ML_DSA;
+    size_t signature_size =
+        PSA_SIGN_OUTPUT_SIZE(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg, alg);
+    uint8_t *signature = NULL;
+    size_t signature_length = 0;
+    uint8_t digest[PSA_HASH_LENGTH(PSA_ALG_SHA_256)];
+    size_t digest_length = 0;
+
+    PSA_INIT();
+
+    PSA_ASSERT(import_key_data(PSA_KEY_TYPE_ML_DSA_KEY_PAIR, bits_arg,
+                               PSA_KEY_USAGE_SIGN_MESSAGE |
+                               PSA_KEY_USAGE_VERIFY_MESSAGE,
+                               alg, seed, &key));
+    TEST_CALLOC(signature, signature_size);
+
+    /* The MXCrypto SHA-256 operation stays open while wolfCrypt uses the
+     * crypto block for its DRBG. */
+    PSA_ASSERT(psa_hash_setup(&operation, PSA_ALG_SHA_256));
+    PSA_ASSERT(psa_hash_update(&operation, first_part->x, first_part->len));
+    PSA_ASSERT(psa_sign_message(key, alg, first_part->x, first_part->len,
+                                signature, signature_size,
+                                &signature_length));
+    PSA_ASSERT(psa_hash_update(&operation, second_part->x, second_part->len));
+    PSA_ASSERT(psa_verify_message(key, alg, first_part->x, first_part->len,
+                                  signature, signature_length));
+    PSA_ASSERT(psa_hash_finish(&operation, digest, sizeof(digest),
+                               &digest_length));
+    TEST_MEMORY_COMPARE(digest, digest_length,
+                        expected_digest->x, expected_digest->len);
+
+exit:
+    psa_hash_abort(&operation);
+    psa_destroy_key(key);
+    mbedtls_free(signature);
+    PSA_DONE();
+}
+/* END_CASE */

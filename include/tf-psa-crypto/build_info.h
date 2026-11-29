@@ -27,7 +27,7 @@
 #define TF_PSA_CRYPTO_VERSION_MAJOR           1
 #define TF_PSA_CRYPTO_VERSION_MINOR           2
 #define TF_PSA_CRYPTO_UPSTREAM_VERSION_PATCH  0
-#define IFX_TF_PSA_CRYPTO_VERSION_PATCH       100
+#define IFX_TF_PSA_CRYPTO_VERSION_PATCH       200
 
 /**
  * TF-PSA-Crypto has a 1-byte limitation in patch versioning, but Infineon's
@@ -43,9 +43,9 @@
  *    MMNNPP00
  *    Major version | Minor version | Patch version
  */
-#define TF_PSA_CRYPTO_VERSION_NUMBER         0x0102FE00
-#define TF_PSA_CRYPTO_VERSION_STRING         "1.2.254"
-#define TF_PSA_CRYPTO_VERSION_STRING_FULL    "TF-PSA-Crypto 1.2.254"
+#define TF_PSA_CRYPTO_VERSION_NUMBER         0x0102FD00
+#define TF_PSA_CRYPTO_VERSION_STRING         "1.2.253"
+#define TF_PSA_CRYPTO_VERSION_STRING_FULL    "TF-PSA-Crypto 1.2.253"
 
 /* Macros for build-time platform detection */
 

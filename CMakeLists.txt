@@ -40,7 +40,7 @@ cmake_policy(SET CMP0012 NEW)
 # Infineon package version. Independent of the API version exposed via
 # TF_PSA_CRYPTO_VERSION_STRING in include/tf-psa-crypto/build_info.h, which is
 # derived from IFX_TF_PSA_CRYPTO_VERSION_PATCH through the 1-byte patch mapping.
-set(TF_PSA_CRYPTO_VERSION 1.2.100)
+set(TF_PSA_CRYPTO_VERSION 1.2.200)
 set(TF_PSA_CRYPTO_SOVERSION 2)
 
 if(TEST_CPP)

@@ -631,6 +631,76 @@ psa_status_t psa_key_agreement_raw_builtin(
     size_t shared_secret_size,
     size_t *shared_secret_length);
 
+#if defined(IFX_PSA_SE_DPA_PRESENT)
+/**
+ * \brief Validate an ECC public key before the IFX SE uses it.
+ *
+ * The IFX SE does not check that an ECC public key it receives is a valid
+ * point on its curve. This function checks the encoding and length, that
+ * both coordinates are in [0, p) and that the point satisfies the curve
+ * equation. P-256 keys are checked with p256-m when
+ * #MBEDTLS_PSA_P256M_DRIVER_ENABLED is set, because the software ECP code is
+ * then usually not compiled for that curve. Other keys are checked with the
+ * software ECP code.
+ *
+ * \param type        The ECC public key type (PSA_KEY_TYPE_ECC_PUBLIC_KEY()).
+ * \param bits        The key size in bits, or 0 to infer it from
+ *                    \p data_length.
+ * \param[in] data    The public key, in the format of
+ *                    psa_export_public_key().
+ * \param data_length Size of \p data in bytes.
+ *
+ * \retval #PSA_SUCCESS
+ *         \p data is a valid public key on the curve given by \p type and
+ *         \p bits.
+ * \retval #PSA_ERROR_INVALID_ARGUMENT
+ *         \p data is not a valid public key on that curve, or \p type is not
+ *         an ECC public key type.
+ * \retval #PSA_ERROR_NOT_SUPPORTED
+ *         The curve is not supported, or neither p256-m (for P-256) nor the
+ *         software ECP code that performs the check is in the build.
+ * \retval #PSA_ERROR_INSUFFICIENT_MEMORY \emptydescription
+ */
+psa_status_t psa_ifx_se_validate_ecc_public_key(psa_key_type_t type,
+                                                size_t bits,
+                                                const uint8_t *data,
+                                                size_t data_length);
+#endif /* IFX_PSA_SE_DPA_PRESENT */
+
+#if defined(IFX_PSA_SE_DPA_PRESENT) && defined(PSA_WANT_ALG_ECDH)
+/**
+ * \brief Validate an ECDH peer public key before the IFX SE uses it.
+ *
+ * The IFX SE accepts an ECDH peer point that is not on the curve of the
+ * private key, or that has a coordinate >= p, and computes a result instead
+ * of returning the invalid-argument error that ifx_se_raw_key_agreement()
+ * documents. Such points are the input of invalid-curve attacks. This
+ * function checks the peer key with psa_ifx_se_validate_ecc_public_key():
+ * the encoding and length, that both coordinates are in [0, p) and that the
+ * point satisfies the curve equation, so that the SE only sees valid points.
+ *
+ * \param[in] attributes      The attributes of the SE private key.
+ * \param[in] peer_key        The peer public key, in the format of
+ *                            psa_export_public_key().
+ * \param[in] peer_key_length Size of \p peer_key in bytes.
+ *
+ * \retval #PSA_SUCCESS
+ *         \p peer_key is a valid public key on the curve of the private key.
+ * \retval #PSA_ERROR_INVALID_ARGUMENT
+ *         \p peer_key is not a valid public key on the curve of the private
+ *         key, or the private key is not an ECC key pair.
+ * \retval #PSA_ERROR_NOT_SUPPORTED
+ *         The curve is not supported, or neither p256-m (for P-256) nor the
+ *         software ECP code that performs the check is in the build. The SE
+ *         is not called in this case.
+ * \retval #PSA_ERROR_INSUFFICIENT_MEMORY \emptydescription
+ */
+psa_status_t psa_ifx_se_validate_ecdh_peer_key(
+    const psa_key_attributes_t *attributes,
+    const uint8_t *peer_key,
+    size_t peer_key_length);
+#endif /* IFX_PSA_SE_DPA_PRESENT && PSA_WANT_ALG_ECDH */
+
 /**
  * \brief Set the maximum number of ops allowed to be executed by an
  *        interruptible function in a single call.

@@ -80,6 +80,10 @@
 #include "tfm_builtin_key_loader.h"
 #endif /* PSA_CRYPTO_DRIVER_TFM_BUILTIN_KEY_LOADER */
 
+#if defined(IFX_PSA_SE_DPA_PRESENT) && defined(MBEDTLS_PSA_P256M_DRIVER_ENABLED)
+#include "../drivers/p256-m/p256-m/p256-m.h"
+#endif /* IFX_PSA_SE_DPA_PRESENT && MBEDTLS_PSA_P256M_DRIVER_ENABLED */
+
 #if defined(MBEDTLS_PSA_BUILTIN_ALG_HKDF) ||          \
     defined(MBEDTLS_PSA_BUILTIN_ALG_HKDF_EXTRACT) ||  \
     defined(MBEDTLS_PSA_BUILTIN_ALG_HKDF_EXPAND)
@@ -1286,6 +1290,28 @@ psa_status_t psa_destroy_key(mbedtls_svc_key_id_t key)
         goto exit;
     }
 
+#if defined(MBEDTLS_PSA_CRYPTO_DRIVERS) && defined(IFX_PSA_SE_DPA_PRESENT)
+    /* Destroy the SE key before its persistent record. If the SE refuses,
+     * keep the record so that psa_destroy_key() can be retried instead of
+     * leaving an SE key that no record refers to. An SE key that no longer
+     * exists does not block removal of a stale record. */
+    if (psa_key_lifetime_is_external(slot->attr.lifetime) &&
+        (PSA_KEY_LIFETIME_GET_LOCATION(slot->attr.lifetime) ==
+         PSA_KEY_LOCATION_IFX_SE)) {
+        ifx_se_key_id_fih_t se_key = IFX_SE_KEY_ID_FIH_INIT;
+        (void) memcpy(&se_key, slot->key.data, sizeof(se_key));
+
+        status = ifx_se_get_psa_status(
+                    ifx_se_destroy_key(se_key, IFX_SE_NULL_CTX));
+        if ((status != PSA_SUCCESS) &&
+            (status != PSA_ERROR_INVALID_HANDLE) &&
+            (status != PSA_ERROR_DOES_NOT_EXIST)) {
+            overall_status = status;
+            goto exit;
+        }
+    }
+#endif /* MBEDTLS_PSA_CRYPTO_DRIVERS && IFX_PSA_SE_DPA_PRESENT */
+
 #if defined(MBEDTLS_PSA_CRYPTO_STORAGE_C)
     if (!PSA_KEY_LIFETIME_IS_VOLATILE(slot->attr.lifetime)) {
         /* Destroy the copy of the persistent key from storage.
@@ -1297,24 +1323,6 @@ psa_status_t psa_destroy_key(mbedtls_svc_key_id_t key)
         }
     }
 #endif /* defined(MBEDTLS_PSA_CRYPTO_STORAGE_C) */
-
-#if defined(MBEDTLS_PSA_CRYPTO_DRIVERS) && defined(IFX_PSA_SE_DPA_PRESENT)
-    if (psa_key_lifetime_is_external(slot->attr.lifetime)) {
-        if (PSA_KEY_LIFETIME_GET_LOCATION(slot->attr.lifetime) ==
-            PSA_KEY_LOCATION_IFX_SE) {
-            ifx_se_key_id_fih_t se_key = IFX_SE_KEY_ID_FIH_INIT;
-            (void) memcpy(&se_key, slot->key.data, sizeof(se_key));
-
-            status = ifx_se_get_psa_status(
-                        ifx_se_destroy_key(se_key, IFX_SE_NULL_CTX));
-
-            if (overall_status == PSA_SUCCESS) {
-                overall_status = status;
-            }
-            goto exit;
-        }
-    }
-#endif /* MBEDTLS_PSA_CRYPTO_DRIVERS && IFX_PSA_SE_DPA_PRESENT */
 
 exit:
     /* Unregister from reading the slot. If we are the last active reader
@@ -1408,7 +1416,15 @@ psa_status_t psa_export_key_internal(
     if (key_type_is_raw_bytes(type) ||
         PSA_KEY_TYPE_IS_RSA(type)   ||
         PSA_KEY_TYPE_IS_ECC(type)   ||
-        PSA_KEY_TYPE_IS_DH(type)) {
+        PSA_KEY_TYPE_IS_DH(type)
+#if defined(IFX_PSA_WOLFCRYPTO_PRESENT)
+        /* The wolfCrypt driver stores ML-DSA and ML-KEM keys in the PSA
+         * export format: the seed of a key pair, the encoding of a public
+         * key. */
+        || PSA_KEY_TYPE_IS_ML_DSA(type)
+        || PSA_KEY_TYPE_IS_ML_KEM(type)
+#endif
+        ) {
         return psa_export_key_buffer_internal(
             key_buffer, key_buffer_size,
             data, data_size, data_length);
@@ -1480,7 +1496,12 @@ psa_status_t psa_export_public_key_internal(
 
     if (PSA_KEY_TYPE_IS_PUBLIC_KEY(type) &&
         (PSA_KEY_TYPE_IS_RSA(type) || PSA_KEY_TYPE_IS_ECC(type) ||
-         PSA_KEY_TYPE_IS_DH(type))) {
+         PSA_KEY_TYPE_IS_DH(type)
+#if defined(IFX_PSA_WOLFCRYPTO_PRESENT)
+         /* Stored in its PSA export format by the wolfCrypt driver. */
+         || PSA_KEY_TYPE_IS_ML_DSA(type) || PSA_KEY_TYPE_IS_ML_KEM(type)
+#endif
+        )) {
         /* Exporting public -> public */
         return psa_export_key_buffer_internal(
             key_buffer, key_buffer_size,
@@ -1864,6 +1885,16 @@ static psa_status_t psa_start_key_creation(
         return status;
     }
 
+#if defined(MBEDTLS_PSA_CRYPTO_STORAGE_C)
+    /* Reject an existing persistent identifier before any driver creates key
+     * material. Otherwise an opaque driver such as the IFX SE would create a
+     * key that psa_finish_key_creation() then cannot record. */
+    if (!PSA_KEY_LIFETIME_IS_VOLATILE(attributes->lifetime) &&
+        (psa_is_key_present_in_storage(attributes->id) == 1)) {
+        return PSA_ERROR_ALREADY_EXISTS;
+    }
+#endif /* MBEDTLS_PSA_CRYPTO_STORAGE_C */
+
     int key_is_volatile = PSA_KEY_LIFETIME_IS_VOLATILE(attributes->lifetime);
     psa_key_id_t volatile_key_id;
 
@@ -1984,6 +2015,33 @@ static void psa_fail_key_creation(psa_key_slot_t *slot)
     if (slot == NULL) {
         return;
     }
+
+#if defined(MBEDTLS_PSA_CRYPTO_DRIVERS) && defined(IFX_PSA_SE_DPA_PRESENT)
+    /* The IFX SE driver writes the SE key identifier into the zero-initialized
+     * slot buffer only after the SE has created the key. A non-zero identifier
+     * therefore means that the SE holds a key that will not be recorded:
+     * destroy it so that it does not stay orphaned in SE key storage.
+     * psa_start_key_creation() has already rejected existing persistent
+     * identifiers, so this never destroys the key of an existing record.
+     * Do not decode the identifier to test it: FIH decoding of an all-zero
+     * identifier fails its integrity check. */
+    if ((PSA_KEY_LIFETIME_GET_LOCATION(slot->attr.lifetime) ==
+         PSA_KEY_LOCATION_IFX_SE) &&
+        (slot->key.bytes >= sizeof(ifx_se_key_id_fih_t))) {
+        uint8_t key_id_bits = 0u;
+        size_t i;
+
+        for (i = 0u; i < sizeof(ifx_se_key_id_fih_t); i++) {
+            key_id_bits |= slot->key.data[i];
+        }
+        if (key_id_bits != 0u) {
+            ifx_se_key_id_fih_t se_key = IFX_SE_KEY_ID_FIH_INIT;
+
+            (void) memcpy(&se_key, slot->key.data, sizeof(se_key));
+            (void) ifx_se_destroy_key(se_key, IFX_SE_NULL_CTX);
+        }
+    }
+#endif /* MBEDTLS_PSA_CRYPTO_DRIVERS && IFX_PSA_SE_DPA_PRESENT */
 
 #if defined(MBEDTLS_THREADING_C)
     /* If the lock operation fails we still wipe the slot.
@@ -7294,6 +7352,11 @@ psa_status_t psa_key_derivation_output_key_custom(
                             slot,
                             (const uint8_t *) &se_key,
                             sizeof(se_key));
+                if (status != PSA_SUCCESS) {
+                    /* The slot does not reference the new SE key, so
+                     * psa_fail_key_creation() cannot roll it back. */
+                    (void) ifx_se_destroy_key(se_key, IFX_SE_NULL_CTX);
+                }
             }
         } else
 #endif /* MBEDTLS_PSA_CRYPTO_DRIVERS && IFX_PSA_SE_DPA_PRESENT */
@@ -8385,6 +8448,85 @@ psa_status_t psa_key_derivation_input_key(
 /* Key agreement */
 /****************************************************************/
 
+#if defined(IFX_PSA_SE_DPA_PRESENT)
+psa_status_t psa_ifx_se_validate_ecc_public_key(psa_key_type_t type,
+                                                size_t bits,
+                                                const uint8_t *data,
+                                                size_t data_length)
+{
+    if (!PSA_KEY_TYPE_IS_ECC_PUBLIC_KEY(type)) {
+        return PSA_ERROR_INVALID_ARGUMENT;
+    }
+
+#if defined(MBEDTLS_PSA_P256M_DRIVER_ENABLED)
+    /* With p256-m, the built-in ECP code is usually not compiled for
+     * SECP256R1 (for example in the TF-M medium profile), so check P-256
+     * points with p256-m. p256_validate_pubkey() checks that both coordinates
+     * are in [0, p) and that the point is on the curve. It takes the point
+     * without the format byte, so check that byte here. */
+    if ((PSA_KEY_TYPE_ECC_GET_FAMILY(type) == PSA_ECC_FAMILY_SECP_R1) &&
+        ((bits == 256u) ||
+         ((bits == 0u) &&
+          (data_length == PSA_KEY_EXPORT_ECC_PUBLIC_KEY_MAX_SIZE(256u))))) {
+        if ((data_length != PSA_KEY_EXPORT_ECC_PUBLIC_KEY_MAX_SIZE(256u)) ||
+            (data[0] != 0x04u)) {
+            return PSA_ERROR_INVALID_ARGUMENT;
+        }
+        return (p256_validate_pubkey(data + 1) == P256_SUCCESS) ?
+               PSA_SUCCESS : PSA_ERROR_INVALID_ARGUMENT;
+    }
+#endif /* MBEDTLS_PSA_P256M_DRIVER_ENABLED */
+
+    /* Same condition under which psa_crypto_ecp.c provides the parser. */
+#if defined(MBEDTLS_PSA_BUILTIN_KEY_TYPE_ECC_KEY_PAIR_BASIC) || \
+    defined(MBEDTLS_PSA_BUILTIN_KEY_TYPE_ECC_KEY_PAIR_IMPORT) || \
+    defined(MBEDTLS_PSA_BUILTIN_KEY_TYPE_ECC_KEY_PAIR_EXPORT) || \
+    defined(MBEDTLS_PSA_BUILTIN_KEY_TYPE_ECC_PUBLIC_KEY) || \
+    defined(MBEDTLS_PSA_BUILTIN_ALG_ECDSA) || \
+    defined(MBEDTLS_PSA_BUILTIN_ALG_DETERMINISTIC_ECDSA) || \
+    defined(MBEDTLS_PSA_BUILTIN_ALG_ECDH)
+    {
+        mbedtls_ecp_keypair *ecp = NULL;
+        psa_status_t status = mbedtls_psa_ecp_load_representation(
+            type, bits, data, data_length, &ecp);
+
+        mbedtls_ecp_keypair_free(ecp);
+        mbedtls_free(ecp);
+        return status;
+    }
+#else
+    /* Without the software parser the point cannot be checked. Refuse
+     * rather than pass an unchecked point to the SE. With p256-m alone, this
+     * is reached for every curve other than P-256, so SE keys on other curves
+     * need the software ECP code for that curve (it is built when the curve's
+     * PSA_WANT_ECC_xxx option is set and no driver accelerates it). */
+    (void) bits;
+    (void) data;
+    (void) data_length;
+    return PSA_ERROR_NOT_SUPPORTED;
+#endif
+}
+#endif /* IFX_PSA_SE_DPA_PRESENT */
+
+#if defined(IFX_PSA_SE_DPA_PRESENT) && defined(PSA_WANT_ALG_ECDH)
+psa_status_t psa_ifx_se_validate_ecdh_peer_key(
+    const psa_key_attributes_t *attributes,
+    const uint8_t *peer_key,
+    size_t peer_key_length)
+{
+    psa_key_type_t type = psa_get_key_type(attributes);
+
+    if (!PSA_KEY_TYPE_IS_ECC_KEY_PAIR(type)) {
+        return PSA_ERROR_INVALID_ARGUMENT;
+    }
+
+    return psa_ifx_se_validate_ecc_public_key(
+        PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_KEY_TYPE_ECC_GET_FAMILY(type)),
+        psa_get_key_bits(attributes),
+        peer_key, peer_key_length);
+}
+#endif /* IFX_PSA_SE_DPA_PRESENT && PSA_WANT_ALG_ECDH */
+
 psa_status_t psa_key_agreement_raw_builtin(const psa_key_attributes_t *attributes,
                                            const uint8_t *key_buffer,
                                            size_t key_buffer_size,
@@ -8527,13 +8669,18 @@ psa_status_t psa_key_derivation_key_agreement(psa_key_derivation_operation_t *op
             ifx_se_key_id_fih_t se_key = IFX_SE_KEY_ID_FIH_INIT;
             (void)memcpy(&se_key, slot->key.data, sizeof(se_key));
 
-            status = ifx_se_get_psa_status(
-                        ifx_se_key_derivation_key_agreement(
-                            &operation->ctx.ifx_se_op,
-                            IFX_SE_KEY_DERIVATION_INPUT_SECRET,
-                            se_key,
-                            ifx_se_fih_ptr_encode(peer_key), ifx_se_fih_uint_encode(peer_key_length),
-                            IFX_SE_NULL_CTX ));
+            status = psa_ifx_se_validate_ecdh_peer_key(&slot->attr,
+                                                       peer_key,
+                                                       peer_key_length);
+            if (status == PSA_SUCCESS) {
+                status = ifx_se_get_psa_status(
+                            ifx_se_key_derivation_key_agreement(
+                                &operation->ctx.ifx_se_op,
+                                IFX_SE_KEY_DERIVATION_INPUT_SECRET,
+                                se_key,
+                                ifx_se_fih_ptr_encode(peer_key), ifx_se_fih_uint_encode(peer_key_length),
+                                IFX_SE_NULL_CTX ));
+            }
         }
         else
         {

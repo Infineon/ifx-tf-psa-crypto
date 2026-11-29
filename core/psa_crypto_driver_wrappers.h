@@ -173,6 +173,106 @@ enum {
 static cy_cmgr_crypto_hw_t crypto_obj = CY_CMGR_CRYPTO_OBJ_INIT;
 #endif /* IFX_PSA_MXCRYPTO_PRESENT */
 
+#if defined(IFX_PSA_WOLFCRYPTO_PRESENT)
+/* Workarounds for the wolfCrypt driver of cy-mbedtls-acceleration
+ * release-v3.2.0. */
+
+/* wolfCrypt rejects a NULL message even when it is empty, and the core passes
+ * NULL for an empty input that it copies. */
+static inline const uint8_t *ifx_wolfcrypto_input_or_dummy(
+    const uint8_t *input, size_t input_length )
+{
+    static const uint8_t dummy = 0;
+
+    return( input_length == 0 ? &dummy : input );
+}
+
+/* wolfCrypt reports a signature of the wrong length as a buffer error. */
+static inline psa_status_t ifx_wolfcrypto_check_mldsa_signature_length(
+    const psa_key_attributes_t *attributes, psa_algorithm_t alg,
+    size_t signature_length )
+{
+    if( PSA_ALG_IS_ML_DSA( alg ) &&
+        PSA_KEY_TYPE_IS_ML_DSA( psa_get_key_type( attributes ) ) &&
+        signature_length !=
+            PSA_ML_DSA_SIGNATURE_SIZE( psa_get_key_bits( attributes ) ) )
+        return( PSA_ERROR_INVALID_SIGNATURE );
+
+    return( PSA_SUCCESS );
+}
+
+/* FIPS 204 limits the ML-DSA context to 255 bytes. The driver reports a longer
+ * context as not supported instead of invalid. */
+static inline psa_status_t ifx_wolfcrypto_check_mldsa_context_length(
+    psa_algorithm_t alg, size_t context_length )
+{
+    if( PSA_ALG_IS_ML_DSA( alg ) && context_length > 255 )
+        return( PSA_ERROR_INVALID_ARGUMENT );
+
+    return( PSA_SUCCESS );
+}
+
+/* The driver imports an ML-KEM public key without the FIPS 203 modulus check:
+ * every 12-bit coefficient of the encoded vector t must be below q = 3329. */
+static inline psa_status_t ifx_wolfcrypto_check_mlkem_public_key(
+    psa_key_type_t type, const uint8_t *key, size_t key_length )
+{
+    size_t i;
+
+    if( type != PSA_KEY_TYPE_ML_KEM_PUBLIC_KEY || key_length < 32 )
+        return( PSA_SUCCESS );
+
+    /* The encoded vector t is followed by the 32-byte seed rho. */
+    for( i = 0; i + 3 <= key_length - 32; i += 3 )
+    {
+        uint16_t c0 = (uint16_t) ( key[i] | ( ( key[i + 1] & 0x0F ) << 8 ) );
+        uint16_t c1 = (uint16_t) ( ( key[i + 1] >> 4 ) | ( key[i + 2] << 4 ) );
+
+        if( c0 >= 3329 || c1 >= 3329 )
+            return( PSA_ERROR_INVALID_ARGUMENT );
+    }
+
+    return( PSA_SUCCESS );
+}
+/* The driver accepts every ML-DSA and ML-KEM parameter set, including those
+ * that wolfCrypt is built without. Without any IFX_WOLFCRYPTO_*_ENABLED
+ * build option, all parameter sets are left to the driver. */
+static inline int ifx_wolfcrypto_pqc_key_size_enabled( psa_key_type_t type,
+                                                       size_t bits )
+{
+#if defined(IFX_WOLFCRYPTO_MLDSA_44_ENABLED) || \
+    defined(IFX_WOLFCRYPTO_MLDSA_65_ENABLED) || \
+    defined(IFX_WOLFCRYPTO_MLDSA_87_ENABLED) || \
+    defined(IFX_WOLFCRYPTO_MLKEM_1024_ENABLED)
+    int enabled = 0;
+
+    if( PSA_KEY_TYPE_IS_ML_DSA( type ) )
+    {
+#if defined(IFX_WOLFCRYPTO_MLDSA_44_ENABLED)
+        enabled |= ( bits == 44 );
+#endif
+#if defined(IFX_WOLFCRYPTO_MLDSA_65_ENABLED)
+        enabled |= ( bits == 65 );
+#endif
+#if defined(IFX_WOLFCRYPTO_MLDSA_87_ENABLED)
+        enabled |= ( bits == 87 );
+#endif
+        return( enabled );
+    }
+    if( PSA_KEY_TYPE_IS_ML_KEM( type ) )
+    {
+#if defined(IFX_WOLFCRYPTO_MLKEM_1024_ENABLED)
+        enabled |= ( bits == 1024 );
+#endif
+        return( enabled );
+    }
+#endif
+    (void) type;
+    (void) bits;
+    return( 1 );
+}
+#endif /* IFX_PSA_WOLFCRYPTO_PRESENT */
+
 static inline psa_status_t psa_driver_wrapper_init( void )
 {
     psa_status_t status = PSA_ERROR_CORRUPTION_DETECTED;
@@ -267,13 +367,20 @@ static inline psa_status_t psa_driver_wrapper_sign_message(
             if( status != PSA_ERROR_NOT_SUPPORTED )
                 return( status );
 #endif /* IFX_PSA_CRYPTOLITE_PRESENT && IFX_PSA_CRYPTOLITE_ECDSA_SIGN */
-#if defined(IFX_PSA_WOLFCRYPTO_PRESENT) && defined(IFX_PSA_WOLFCRYPTO_MLDSA_SIGN)
-            status = ifx_wolfcrypto_transparent_sign_message( attributes,
-                        key_buffer, key_buffer_size, alg, input, input_length,
-                        signature, signature_size, signature_length );
-            if( status != PSA_ERROR_NOT_SUPPORTED )
-                return( status );
-#endif /* IFX_PSA_WOLFCRYPTO_PRESENT && IFX_PSA_WOLFCRYPTO_MLDSA_SIGN */
+#if defined(IFX_PSA_WOLFCRYPTO_PRESENT) && defined(IFX_PSA_WOLFCRYPTO_MLDSA_SIGN_CONTEXT)
+            /* Not ifx_wolfcrypto_transparent_sign_message(): it omits the
+             * FIPS 204 context prefix. An empty context is the FIPS 204 result. */
+            if( PSA_ALG_IS_ML_DSA( alg ) )
+            {
+                status = ifx_wolfcrypto_transparent_sign_message_with_context(
+                            attributes, key_buffer, key_buffer_size, alg,
+                            ifx_wolfcrypto_input_or_dummy( input, input_length ),
+                            input_length, NULL, 0,
+                            signature, signature_size, signature_length );
+                if( status != PSA_ERROR_NOT_SUPPORTED )
+                    return( status );
+            }
+#endif /* IFX_PSA_WOLFCRYPTO_PRESENT && IFX_PSA_WOLFCRYPTO_MLDSA_SIGN_CONTEXT */
 #endif /* PSA_CRYPTO_ACCELERATOR_DRIVER_PRESENT */
 
 #if defined(TF_PSA_CRYPTO_PQCP_MLDSA_ENABLED)
@@ -629,13 +736,24 @@ static inline psa_status_t psa_driver_wrapper_verify_message(
             if( status != PSA_ERROR_NOT_SUPPORTED )
                 return( status );
 #endif /* IFX_PSA_CRYPTOLITE_PRESENT && IFX_PSA_CRYPTOLITE_ECDSA_VERIFY */
-#if defined(IFX_PSA_WOLFCRYPTO_PRESENT) && defined(IFX_PSA_WOLFCRYPTO_MLDSA_VERIFY)
-            status = ifx_wolfcrypto_transparent_verify_message( attributes,
-                        key_buffer, key_buffer_size, alg, input, input_length,
-                        signature, signature_length );
-            if( status != PSA_ERROR_NOT_SUPPORTED )
-                return( status );
-#endif /* IFX_PSA_WOLFCRYPTO_PRESENT && IFX_PSA_WOLFCRYPTO_MLDSA_VERIFY */
+#if defined(IFX_PSA_WOLFCRYPTO_PRESENT) && defined(IFX_PSA_WOLFCRYPTO_MLDSA_VERIFY_CONTEXT)
+            /* Not ifx_wolfcrypto_transparent_verify_message(): it omits the
+             * FIPS 204 context prefix. An empty context is the FIPS 204 result. */
+            if( PSA_ALG_IS_ML_DSA( alg ) )
+            {
+                status = ifx_wolfcrypto_check_mldsa_signature_length(
+                            attributes, alg, signature_length );
+                if( status != PSA_SUCCESS )
+                    return( status );
+                status = ifx_wolfcrypto_transparent_verify_message_with_context(
+                            attributes, key_buffer, key_buffer_size, alg,
+                            ifx_wolfcrypto_input_or_dummy( input, input_length ),
+                            input_length, NULL, 0,
+                            signature, signature_length );
+                if( status != PSA_ERROR_NOT_SUPPORTED )
+                    return( status );
+            }
+#endif /* IFX_PSA_WOLFCRYPTO_PRESENT && IFX_PSA_WOLFCRYPTO_MLDSA_VERIFY_CONTEXT */
 #endif /* PSA_CRYPTO_ACCELERATOR_DRIVER_PRESENT */
 
 #if defined(TF_PSA_CRYPTO_PQCP_MLDSA_ENABLED)
@@ -727,9 +845,14 @@ static inline psa_status_t psa_driver_wrapper_sign_message_with_context(
         case PSA_KEY_LOCATION_LOCAL_STORAGE:
 #if defined(PSA_CRYPTO_ACCELERATOR_DRIVER_PRESENT)
 #if defined(IFX_PSA_WOLFCRYPTO_PRESENT) && defined(IFX_PSA_WOLFCRYPTO_MLDSA_SIGN_CONTEXT)
+            status = ifx_wolfcrypto_check_mldsa_context_length(
+                        alg, context_length );
+            if( status != PSA_SUCCESS )
+                return( status );
             status = ifx_wolfcrypto_transparent_sign_message_with_context( attributes,
-                        key_buffer, key_buffer_size, alg, input, input_length,
-                        context, context_length,
+                        key_buffer, key_buffer_size, alg,
+                        ifx_wolfcrypto_input_or_dummy( input, input_length ),
+                        input_length, context, context_length,
                         signature, signature_size, signature_length );
             if( status != PSA_ERROR_NOT_SUPPORTED )
                 return( status );
@@ -795,9 +918,18 @@ static inline psa_status_t psa_driver_wrapper_verify_message_with_context(
         case PSA_KEY_LOCATION_LOCAL_STORAGE:
 #if defined(PSA_CRYPTO_ACCELERATOR_DRIVER_PRESENT)
 #if defined(IFX_PSA_WOLFCRYPTO_PRESENT) && defined(IFX_PSA_WOLFCRYPTO_MLDSA_VERIFY_CONTEXT)
+            status = ifx_wolfcrypto_check_mldsa_context_length(
+                        alg, context_length );
+            if( status != PSA_SUCCESS )
+                return( status );
+            status = ifx_wolfcrypto_check_mldsa_signature_length(
+                        attributes, alg, signature_length );
+            if( status != PSA_SUCCESS )
+                return( status );
             status = ifx_wolfcrypto_transparent_verify_message_with_context( attributes,
-                        key_buffer, key_buffer_size, alg, input, input_length,
-                        context, context_length,
+                        key_buffer, key_buffer_size, alg,
+                        ifx_wolfcrypto_input_or_dummy( input, input_length ),
+                        input_length, context, context_length,
                         signature, signature_length );
             if( status != PSA_ERROR_NOT_SUPPORTED )
                 return( status );
@@ -1648,6 +1780,13 @@ static inline psa_status_t psa_driver_wrapper_generate_key(
                     break;
 #endif /* IFX_PSA_CRYPTOLITE_PRESENT && IFX_PSA_CRYPTOLITE_KEY_GENERATION */
 #if defined(IFX_PSA_WOLFCRYPTO_PRESENT) && defined(IFX_PSA_WOLFCRYPTO_KEY_GENERATION)
+                if( !ifx_wolfcrypto_pqc_key_size_enabled(
+                        psa_get_key_type( attributes ),
+                        psa_get_key_bits( attributes ) ) )
+                {
+                    status = PSA_ERROR_NOT_SUPPORTED;
+                    break;
+                }
                 status = ifx_wolfcrypto_transparent_generate_key(
                     attributes, key_buffer, key_buffer_size,
                     key_buffer_length );
@@ -1760,6 +1899,25 @@ static inline psa_status_t psa_driver_wrapper_import_key(
             status = ifx_wolfcrypto_transparent_import_key( attributes,
                         data, data_length, key_buffer, key_buffer_size,
                         key_buffer_length, bits );
+            if( status == PSA_SUCCESS &&
+                !ifx_wolfcrypto_pqc_key_size_enabled(
+                    psa_get_key_type( attributes ), *bits ) )
+            {
+                mbedtls_platform_zeroize( key_buffer, *key_buffer_length );
+                *key_buffer_length = 0;
+                return( PSA_ERROR_NOT_SUPPORTED );
+            }
+            if( status == PSA_SUCCESS )
+            {
+                status = ifx_wolfcrypto_check_mlkem_public_key(
+                            psa_get_key_type( attributes ),
+                            key_buffer, *key_buffer_length );
+                if( status != PSA_SUCCESS )
+                {
+                    *key_buffer_length = 0;
+                    return( status );
+                }
+            }
             if( status != PSA_ERROR_NOT_SUPPORTED )
                 return( status );
 #endif /* IFX_PSA_WOLFCRYPTO_PRESENT && IFX_PSA_WOLFCRYPTO_IMPORT */
@@ -1822,7 +1980,19 @@ static inline psa_status_t psa_driver_wrapper_import_key(
         case PSA_KEY_LOCATION_IFX_SE:
         {
             uint32_t data_crc;
-            uint8_t *temp_data = mbedtls_calloc( 1, data_length + IFX_CRC32_CRC_SIZE );
+            uint8_t *temp_data;
+
+            if( PSA_KEY_TYPE_IS_ECC_PUBLIC_KEY( psa_get_key_type( attributes ) ) )
+            {
+                status = psa_ifx_se_validate_ecc_public_key(
+                            psa_get_key_type( attributes ),
+                            psa_get_key_bits( attributes ),
+                            data, data_length );
+                if( status != PSA_SUCCESS )
+                    return( status );
+            }
+
+            temp_data = mbedtls_calloc( 1, data_length + IFX_CRC32_CRC_SIZE );
             if( temp_data != NULL )
             {
                 ifx_se_key_id_fih_t se_key = IFX_SE_KEY_ID_FIH_INIT;
@@ -1856,6 +2026,12 @@ static inline psa_status_t psa_driver_wrapper_import_key(
                         memcpy( key_buffer, &se_key, sizeof( se_key ) );
                         *key_buffer_length = sizeof( se_key );
                         *bits = ifx_se_get_key_bits( &se_attributes );
+                    }
+                    else
+                    {
+                        /* The key identifier is not returned to the core,
+                         * so psa_fail_key_creation() cannot roll it back. */
+                        (void) ifx_se_destroy_key( se_key, IFX_SE_NULL_CTX );
                     }
                 }
 
@@ -5085,6 +5261,12 @@ static inline psa_status_t psa_driver_wrapper_key_agreement(
         {
             ifx_se_key_id_fih_t se_key = IFX_SE_KEY_ID_FIH_INIT;
 
+            status = psa_ifx_se_validate_ecdh_peer_key( attributes,
+                                                        peer_key,
+                                                        peer_key_length );
+            if( status != PSA_SUCCESS )
+                return( status );
+
             memcpy( &se_key, key_buffer, sizeof( se_key ) );
 
             status = ifx_se_get_psa_status(
@@ -5198,6 +5380,14 @@ static inline psa_status_t psa_driver_wrapper_decapsulate(
              * cycle through all known transparent accelerators */
 #if defined(PSA_CRYPTO_ACCELERATOR_DRIVER_PRESENT)
 #if defined(IFX_PSA_WOLFCRYPTO_PRESENT) && defined(IFX_PSA_WOLFCRYPTO_MLKEM_DECAPSULATE)
+            /* wolfCrypt reports a ciphertext of the wrong length as a buffer
+             * error. */
+            if( PSA_KEY_TYPE_IS_ML_KEM( psa_get_key_type( attributes ) ) &&
+                alg == PSA_ALG_ML_KEM &&
+                ciphertext_length != PSA_ENCAPSULATE_CIPHERTEXT_SIZE(
+                    psa_get_key_type( attributes ),
+                    psa_get_key_bits( attributes ), alg ) )
+                return( PSA_ERROR_INVALID_ARGUMENT );
             status = ifx_wolfcrypto_transparent_decapsulate( attributes,
                         key_buffer, key_buffer_size, alg,
                         ciphertext, ciphertext_length,

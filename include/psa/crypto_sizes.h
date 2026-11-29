@@ -675,6 +675,15 @@
 #undef PSA_SIGNATURE_MAX_SIZE
 #define PSA_SIGNATURE_MAX_SIZE      PSA_ML_DSA_SIGNATURE_SIZE(87)
 #endif
+/* IFX_PSA_ML_DSA_MAX_KEY_BITS (44, 65 or 87) and IFX_PSA_ML_KEM_MAX_KEY_BITS
+ * (512, 768 or 1024) give the largest ML-DSA and ML-KEM parameter sets that an
+ * Infineon driver, such as the wolfCrypt transparent driver, provides. Define
+ * them in the user configuration to size the maximum-size macros for them. */
+#if defined(IFX_PSA_ML_DSA_MAX_KEY_BITS) && \
+    (PSA_ML_DSA_SIGNATURE_SIZE(IFX_PSA_ML_DSA_MAX_KEY_BITS) > PSA_SIGNATURE_MAX_SIZE)
+#undef PSA_SIGNATURE_MAX_SIZE
+#define PSA_SIGNATURE_MAX_SIZE      PSA_ML_DSA_SIGNATURE_SIZE(IFX_PSA_ML_DSA_MAX_KEY_BITS)
+#endif
 
 /** Sufficient ciphertext buffer size for psa_encapsulate().
  *
@@ -1032,6 +1041,16 @@
 #define PSA_EXPORT_KEY_PAIR_MAX_SIZE    \
     PSA_KEY_EXPORT_FFDH_KEY_PAIR_MAX_SIZE(PSA_VENDOR_FFDH_MAX_KEY_BITS)
 #endif
+#if defined(IFX_PSA_ML_DSA_MAX_KEY_BITS) && \
+    (PSA_ML_DSA_KEY_PAIR_EXPORT_SIZE > PSA_EXPORT_KEY_PAIR_MAX_SIZE)
+#undef PSA_EXPORT_KEY_PAIR_MAX_SIZE
+#define PSA_EXPORT_KEY_PAIR_MAX_SIZE    PSA_ML_DSA_KEY_PAIR_EXPORT_SIZE
+#endif
+#if defined(IFX_PSA_ML_KEM_MAX_KEY_BITS) && \
+    (PSA_ML_KEM_KEY_PAIR_EXPORT_SIZE > PSA_EXPORT_KEY_PAIR_MAX_SIZE)
+#undef PSA_EXPORT_KEY_PAIR_MAX_SIZE
+#define PSA_EXPORT_KEY_PAIR_MAX_SIZE    PSA_ML_KEM_KEY_PAIR_EXPORT_SIZE
+#endif
 
 /** Sufficient buffer size for exporting any asymmetric public key.
  *
@@ -1064,6 +1083,20 @@
 #undef PSA_EXPORT_PUBLIC_KEY_MAX_SIZE
 #define PSA_EXPORT_PUBLIC_KEY_MAX_SIZE    \
     PSA_KEY_EXPORT_FFDH_PUBLIC_KEY_MAX_SIZE(PSA_VENDOR_FFDH_MAX_KEY_BITS)
+#endif
+#if defined(IFX_PSA_ML_DSA_MAX_KEY_BITS) && \
+    (PSA_ML_DSA_PUBLIC_KEY_SIZE(IFX_PSA_ML_DSA_MAX_KEY_BITS) > \
+     PSA_EXPORT_PUBLIC_KEY_MAX_SIZE)
+#undef PSA_EXPORT_PUBLIC_KEY_MAX_SIZE
+#define PSA_EXPORT_PUBLIC_KEY_MAX_SIZE    \
+    PSA_ML_DSA_PUBLIC_KEY_SIZE(IFX_PSA_ML_DSA_MAX_KEY_BITS)
+#endif
+#if defined(IFX_PSA_ML_KEM_MAX_KEY_BITS) && \
+    (PSA_ML_KEM_PUBLIC_KEY_SIZE(IFX_PSA_ML_KEM_MAX_KEY_BITS) > \
+     PSA_EXPORT_PUBLIC_KEY_MAX_SIZE)
+#undef PSA_EXPORT_PUBLIC_KEY_MAX_SIZE
+#define PSA_EXPORT_PUBLIC_KEY_MAX_SIZE    \
+    PSA_ML_KEM_PUBLIC_KEY_SIZE(IFX_PSA_ML_KEM_MAX_KEY_BITS)
 #endif
 
 /* This is the name that was standardized in PSA Crypto v1.3 */

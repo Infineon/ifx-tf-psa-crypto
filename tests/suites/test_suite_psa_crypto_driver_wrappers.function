@@ -838,6 +838,47 @@ exit:
 }
 /* END_CASE */
 
+/* BEGIN_CASE depends_on:MBEDTLS_PSA_CRYPTO_STORAGE_C:PSA_WANT_ALG_ECDSA:PSA_WANT_ECC_SECP_R1_256:PSA_WANT_KEY_TYPE_ECC_KEY_PAIR_GENERATE */
+void generate_key_existing_persistent_id(int key_id_arg)
+{
+    mbedtls_svc_key_id_t key_id = mbedtls_svc_key_id_make(1, key_id_arg);
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    mbedtls_svc_key_id_t duplicate = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_test_driver_key_management_hooks =
+        mbedtls_test_driver_key_management_hooks_init();
+
+    psa_set_key_id(&attributes, key_id);
+    psa_set_key_type(&attributes,
+                     PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
+    psa_set_key_bits(&attributes, 256);
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_SIGN_HASH);
+    psa_set_key_algorithm(&attributes, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+
+    PSA_ASSERT(psa_crypto_init());
+    TEST_USES_KEY_ID(key_id);
+
+    PSA_ASSERT(psa_generate_key(&attributes, &key));
+
+    /* An existing persistent identifier must be rejected before a driver
+     * creates key material: an opaque driver such as an SE would otherwise
+     * create a key that cannot be recorded. */
+    mbedtls_test_driver_key_management_hooks.hits = 0;
+    mbedtls_test_driver_key_management_hooks.hits_generate_key = 0;
+    TEST_EQUAL(psa_generate_key(&attributes, &duplicate),
+               PSA_ERROR_ALREADY_EXISTS);
+    TEST_ASSERT(mbedtls_svc_key_id_is_null(duplicate));
+    TEST_EQUAL(mbedtls_test_driver_key_management_hooks.hits_generate_key, 0);
+
+exit:
+    psa_reset_key_attributes(&attributes);
+    psa_destroy_key(key);
+    PSA_DONE();
+    mbedtls_test_driver_key_management_hooks =
+        mbedtls_test_driver_key_management_hooks_init();
+}
+/* END_CASE */
+
 /* BEGIN_CASE */
 void validate_key(int force_status_arg,
                   int location,

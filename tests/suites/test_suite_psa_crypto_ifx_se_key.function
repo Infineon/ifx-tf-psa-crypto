@@ -143,3 +143,56 @@ exit:
 #endif
 }
 /* END_CASE */
+
+/* BEGIN_CASE */
+void ifx_se_import_ecc_public_key_check(int use_se, data_t *public_key,
+                                        int expected_status_arg)
+{
+    psa_key_location_t location = PSA_KEY_LOCATION_LOCAL_STORAGE;
+    psa_status_t expected_status = (psa_status_t) expected_status_arg;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    uint8_t exported[PSA_EXPORT_PUBLIC_KEY_OUTPUT_SIZE(
+        PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1), 256)] = { 0 };
+    size_t exported_length = 0;
+
+    if (use_se) {
+#if defined(IFX_PSA_SE_DPA_PRESENT)
+        location = PSA_KEY_LOCATION_IFX_SE;
+#else
+        mbedtls_test_skip("IFX SE DPA driver is not enabled", __LINE__, __FILE__);
+        goto exit;
+#endif
+    }
+
+    PSA_ASSERT(psa_crypto_init());
+
+    psa_set_key_lifetime(&attributes,
+        PSA_KEY_LIFETIME_FROM_PERSISTENCE_AND_LOCATION(
+            PSA_KEY_PERSISTENCE_VOLATILE, location));
+    psa_set_key_type(&attributes,
+                     PSA_KEY_TYPE_ECC_PUBLIC_KEY(PSA_ECC_FAMILY_SECP_R1));
+    psa_set_key_bits(&attributes, 256u);
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_VERIFY_HASH);
+    psa_set_key_algorithm(&attributes, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+
+    /* An SE public key must reject the same points as a local one: points off
+     * the curve, coordinates >= p, and the all-zero point. */
+    TEST_EQUAL(psa_import_key(&attributes, public_key->x, public_key->len,
+                              &key),
+               expected_status);
+    if (expected_status == PSA_SUCCESS) {
+        PSA_ASSERT(psa_export_public_key(key, exported, sizeof(exported),
+                                         &exported_length));
+        TEST_MEMORY_COMPARE(exported, exported_length,
+                            public_key->x, public_key->len);
+    } else {
+        TEST_ASSERT(mbedtls_svc_key_id_is_null(key));
+    }
+
+exit:
+    psa_reset_key_attributes(&attributes);
+    psa_destroy_key(key);
+    PSA_DONE();
+}
+/* END_CASE */
